@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Root text expander for hardware keyboards (book cover / Bluetooth).
+
+Grabs every real keyboard in /dev/input, mirrors it through a uinput clone, and when the
+typed tail matches a trigger in snippets.json sends N backspaces + the replacement.
+Run as root:  su -c 'python3 te.py'        Self-test: su -c 'python3 te.py --selftest'
+"""
+import fcntl, glob, json, os, select, signal, struct, subprocess, sys, threading, time
+
+EV = "llHHi"  # struct input_event on 64-bit
+EV_SYN, EV_KEY = 0, 1
+BS, SPACE, CAPS, SHIFTL = 14, 57, 58, 42
+SHIFTS = {42, 54}
+MODS = {29, 97, 56, 100, 125, 126}  # ctrl, alt, meta
+HOTMODS = {56, 100, 125, 126}  # alt, meta: +Space opens the launcher
+FINDER = ["/system/bin/am", "start", "-n", "com.sec.android.app.launcher/.search.SearchActivity"]
+SNIPPETS = os.path.expanduser("~/.config/textexpander/snippets.json")
+
+# US layout: Linux keycode -> (plain, shifted); OUT is the reverse
+KEYMAP, OUT = {}, {}
+for start, lo, hi in [(2, "1234567890-=", "!@#$%^&*()_+"), (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+                      (30, "asdfghjkl;'", 'ASDFGHJKL:"'), (41, "`", "~"), (43, "\\", "|"),
+                      (44, "zxcvbnm,./", "ZXCVBNM<>?")]:
+    for i, (a, b) in enumerate(zip(lo, hi)):
+        KEYMAP[start + i] = (a, b)
+        OUT[a], OUT[b] = (start + i, False), (start + i, True)
+KEYMAP[SPACE] = (" ", " ")
+OUT.update({" ": (SPACE, False), "\n": (28, True),  # Shift+Enter: newline without sending in chat apps
+            "\t": (15, False)})
+
+
+class Clone:
+    """uinput device that mirrors a physical keyboard's name/ids/keys (keeps Android's key layout)."""
+
+    def __init__(self, name, devid, keybits):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY)
+        fcntl.ioctl(self.fd, 0x40045564, EV_KEY)  # UI_SET_EVBIT
+        for code in range(len(keybits) * 8):
+            if keybits[code // 8] >> (code % 8) & 1:
+                fcntl.ioctl(self.fd, 0x40045565, code)  # UI_SET_KEYBIT
+        fcntl.ioctl(self.fd, 0x405C5503, struct.pack("8s80sI", devid, name, 0))  # UI_DEV_SETUP
+        fcntl.ioctl(self.fd, 0x5501)  # UI_DEV_CREATE
+
+    def frame(self, *evs):
+        os.write(self.fd, b"".join(struct.pack(EV, 0, 0, t, c, v) for t, c, v in evs + ((EV_SYN, 0, 0),)))
+
+    def tap(self, code, shift=False):
+        if shift:
+            self.frame((EV_KEY, SHIFTL, 1))
+        self.frame((EV_KEY, code, 1))
+        self.frame((EV_KEY, code, 0))
+        if shift:
+            self.frame((EV_KEY, SHIFTL, 0))
+
+    def expand(self, trigger, text):
+        for _ in trigger:
+            self.tap(BS)
+            time.sleep(0.002)
+        for ch in text:
+            if ch not in OUT:  # shortcut: ASCII only, upgrade to clipboard paste for Unicode
+                print(f"skipping unsupported char {ch!r}", file=sys.stderr)
+                continue
+            self.tap(*OUT[ch])
+            time.sleep(0.002)
+
+
+class Expander:
+    def __init__(self, path):
+        self.path, self.mtime, self.snips = path, 0, {}
+        self.buf, self.shift, self.caps, self.mods, self.pending = "", 0, False, set(), None
+        self.held = set()  # physically held keys, released on the clone before expanding
+        self.eat_space = self.launch = False
+
+    def hotkey(self, code, value):
+        """True if this key event belongs to Alt/Meta+Space and must not reach Android."""
+        if code == SPACE and (self.eat_space or value == 1 and self.mods & HOTMODS):
+            self.eat_space = value != 0
+            self.launch = True
+            return True
+        return False
+
+    def load(self):
+        try:
+            m = os.stat(self.path).st_mtime
+            if m != self.mtime:
+                self.snips, self.mtime = json.load(open(self.path)), m
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:  # keep the last good snippets
+            print(f"snippets: {e}", file=sys.stderr)
+
+    def release(self, code):
+        self.held.discard(code)
+        if code in SHIFTS:
+            self.shift = max(0, self.shift - 1)
+        self.mods.discard(code)
+
+    def press(self, code):
+        self.held.add(code)
+        if code in SHIFTS:
+            self.shift += 1
+        elif code == CAPS:
+            self.caps = not self.caps  # shortcut: assumes caps starts off
+        elif code in MODS:
+            self.mods.add(code)
+            self.buf = ""
+        elif code == BS:
+            self.buf = self.buf[:-1]
+        elif code not in KEYMAP or self.mods:
+            self.buf = ""
+        else:
+            c = KEYMAP[code][1 if self.shift else 0]
+            if self.caps and c.isalpha():
+                c = c.swapcase()
+            self.buf = (self.buf + c)[-64:]
+            self.load()
+            low = self.buf.lower()  # case-insensitive, fires anywhere ("xmyphone" too)
+            for t in sorted(self.snips, key=len, reverse=True):  # shortcut: fires instantly, so no trigger may sit inside another
+                if low.endswith(t.lower()):
+                    self.pending, self.buf = (t, self.snips[t]), ""
+                    return
+
+
+def probe(path):
+    """(name, id, keybits, is_keyboard, is_pointer) of an event node, or None for our own clones."""
+    ev = os.path.basename(path)
+    if "/virtual/" in os.path.realpath(f"/sys/class/input/{ev}/device"):
+        return None
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        name = bytearray(256)
+        n = fcntl.ioctl(fd, 0x81004506, name)  # EVIOCGNAME
+        devid = bytearray(8)
+        fcntl.ioctl(fd, 0x80084502, devid)  # EVIOCGID
+        keys = bytearray(96)
+        fcntl.ioctl(fd, 0x80604521, keys)  # EVIOCGBIT(EV_KEY)
+    finally:
+        os.close(fd)
+    bit = lambda c: keys[c // 8] >> (c % 8) & 1
+    name = bytes(name[:n]).split(b"\0")[0]
+    return name, bytes(devid), bytes(keys), all(map(bit, (30, SPACE, 28))), (b"touch" in name.lower() or b"pen" in name.lower())
+
+
+def main():
+    ex, devs, seen, last = Expander(SNIPPETS), {}, set(), 0  # devs: fd -> (path, clone or None)
+    ex.load()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    while True:
+        if time.time() - last > 2:  # hotplug scan
+            last = time.time()
+            paths = set(glob.glob("/dev/input/event*"))
+            seen &= paths
+            for p in sorted(paths - seen):
+                seen.add(p)
+                try:
+                    info = probe(p)
+                    if not info or not (info[3] or info[4]):
+                        continue
+                    name, devid, keys, is_kb, _ = info
+                    fd = os.open(p, os.O_RDONLY)
+                    clone = None
+                    if is_kb:
+                        clone = Clone(name, devid, keys)
+                        fcntl.ioctl(fd, 0x40044590, 1)  # EVIOCGRAB
+                    devs[fd] = (p, clone)
+                    print(f"{'grabbed' if is_kb else 'watching'} {p} {name.decode()}", file=sys.stderr)
+                except OSError as e:
+                    print(f"{p}: {e}", file=sys.stderr)
+        ready = select.select(list(devs), [], [], 2)[0]
+        for fd in ready:
+            path, clone = devs[fd]
+            try:
+                data = os.read(fd, 24 * 64)
+            except OSError:  # unplugged
+                os.close(fd)
+                del devs[fd]
+                seen.discard(path)
+                if clone:
+                    os.close(clone.fd)
+                print(f"lost {path}", file=sys.stderr)
+                continue
+            for off in range(0, len(data) - 23, 24):
+                _, _, t, c, v = struct.unpack_from(EV, data, off)
+                if not clone:  # touch/pen/pad: any contact ends the current word
+                    if t == EV_KEY and v == 1 and c in (330, 272, 320):
+                        ex.buf = ""
+                    continue
+                if t == EV_KEY and ex.hotkey(c, v):
+                    continue
+                if t == EV_KEY and v != 2:  # drop kernel repeats, Android repeats on its own
+                    (ex.press if v else ex.release)(c)
+                elif t != EV_SYN:
+                    continue
+                os.write(clone.fd, struct.pack(EV, 0, 0, t, c, v))
+                # open after the modifier is up, else Meta's own release (Home) closes the search
+                if t == EV_SYN and ex.launch and not ex.mods & HOTMODS:
+                    ex.launch = False
+                    subprocess.Popen(FINDER, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if t == EV_SYN and ex.pending:
+                    trig, text = ex.pending
+                    ex.pending = None
+                    if ex.held:  # a still-held key would make Android drop the same key typed by the expansion
+                        clone.frame(*((EV_KEY, k, 0) for k in sorted(ex.held)))
+                        time.sleep(0.005)
+                    clone.expand(trig, text)
+
+
+def selftest():
+    ex = Expander("/nonexistent")
+    ex.snips = {";ab": "Hi, There!\n", "b": "short"}
+    codes = {ch: OUT[ch][0] for ch in OUT}
+    for ch in ";ab":
+        ex.press(codes[ch])
+    assert ex.pending == (";ab", "Hi, There!\n"), ex.pending  # longest match at the tail wins
+    ex.pending = None
+    ex.press(29), ex.press(codes[";"]), ex.release(29)  # ctrl+; must not start a trigger
+    ex.press(codes["a"])
+    assert ex.pending is None and ex.buf == "a"
+    ex.buf = ""
+    ex.press(codes["x"]), ex.press(SHIFTL), ex.press(codes["B"]), ex.release(SHIFTL)  # case-insensitive, glued to a word
+    assert ex.pending == ("b", "short"), ex.pending
+    ex.pending = None
+    ex.press(125)  # meta+space: space swallowed (down, repeat, up), launch armed
+    assert [ex.hotkey(SPACE, v) for v in (1, 2, 0)] == [True] * 3 and ex.launch
+    ex.release(125)
+    assert not ex.hotkey(SPACE, 1) and not ex.hotkey(SPACE, 0)  # plain space passes
+    # emission through a real uinput device, read back exclusively (grab) so Android never sees it
+    clone = Clone(b"te-selftest", struct.pack("HHHH", 3, 1, 1, 1), bytes([0xFF] * 96))
+    time.sleep(0.5)
+    sysname = bytearray(64)
+    fcntl.ioctl(clone.fd, 0x8040552C, sysname)  # UI_GET_SYSNAME
+    node = glob.glob(f"/sys/devices/virtual/input/{bytes(sysname).split(bytes(1))[0].decode()}/event*")[0]
+    rd = os.open("/dev/input/" + os.path.basename(node), os.O_RDONLY | os.O_NONBLOCK)
+    fcntl.ioctl(rd, 0x40044590, 1)
+    chunks = []
+    threading.Thread(target=lambda: [chunks.append(os.read(rd, 4096)) for _ in iter(lambda: select.select([rd], [], [], 1)[0], [])], daemon=True).start()
+    clone.expand(";ab", "Hi, There!\n~A")
+    time.sleep(1.5)
+    data, text, shift = b"".join(chunks), ";ab", False
+    for off in range(0, len(data), 24):
+        _, _, t, c, v = struct.unpack_from(EV, data, off)
+        if t != EV_KEY:
+            continue
+        if c == SHIFTL:
+            shift = bool(v)
+        elif v == 1:
+            text = text[:-1] if c == BS else text + ("\n" if c == 28 else KEYMAP[c][shift])
+    assert text == "Hi, There!\n~A", repr(text)
+    print("selftest ok")
+
+
+if __name__ == "__main__":
+    selftest() if "--selftest" in sys.argv else main()

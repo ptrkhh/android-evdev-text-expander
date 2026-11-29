@@ -15,6 +15,11 @@ MODS = {29, 97, 56, 100, 125, 126}  # ctrl, alt, meta
 HOTMODS = {56, 100, 125, 126}  # alt, meta: +Space opens the launcher
 FINDER = ["/system/bin/am", "start", "-n", "com.sec.android.app.launcher/.search.SearchActivity"]
 SNIPPETS = os.path.expanduser("~/.config/textexpander/snippets.json")
+CLIP = "/data/data/com.termux/files/usr/bin/termux-clipboard-set"  # needs the Termux:API app
+CTRL, KEY_V = 29, 47
+PASTE_OVER = 1000  # chars; typing scrambled at ~1200 in a WebView app, paste overwrites the clipboard
+ASCII = str.maketrans({"→": "->", "—": "--", "–": "-", "×": "x", "²": "^2",
+                       "‘": "'", "’": "'", "“": '"', "”": '"', "…": "..."})
 
 # US layout: Linux keycode -> (plain, shifted); OUT is the reverse
 KEYMAP, OUT = {}, {}
@@ -53,15 +58,35 @@ class Clone:
             self.frame((EV_KEY, SHIFTL, 0))
 
     def expand(self, trigger, text):
+        if use_paste(text):  # long: paste like Beeftext; typing scrambles in laggy WebView apps
+            try:
+                subprocess.run([CLIP], input=text.encode(), timeout=5, check=True)
+            except (OSError, subprocess.SubprocessError) as e:
+                print(f"clipboard failed, typing instead: {e}", file=sys.stderr)
+            else:
+                time.sleep(0.1)
+                for _ in trigger:
+                    self.tap(BS)
+                    time.sleep(0.002)
+                self.frame((EV_KEY, CTRL, 1))
+                self.tap(KEY_V)
+                self.frame((EV_KEY, CTRL, 0))
+                return
         for _ in trigger:
             self.tap(BS)
             time.sleep(0.002)
-        for ch in text:
-            if ch not in OUT:  # shortcut: ASCII only, upgrade to clipboard paste for Unicode
+        for i, ch in enumerate(text.translate(ASCII)):
+            if i and i % 32 == 0:  # breather: WebView apps scramble long bursts once their text box lags
+                time.sleep(0.03)
+            if ch not in OUT:  # shortcut: ASCII after the ASCII map, other chars dropped; paste keeps them
                 print(f"skipping unsupported char {ch!r}", file=sys.stderr)
                 continue
             self.tap(*OUT[ch])
             time.sleep(0.002)
+
+
+def use_paste(text):
+    return len(text) > PASTE_OVER
 
 
 class Expander:
@@ -224,6 +249,7 @@ def selftest():
     assert [ex.hotkey(SPACE, v) for v in (1, 2, 0)] == [True] * 3 and ex.launch
     ex.release(125)
     assert not ex.hotkey(SPACE, 1) and not ex.hotkey(SPACE, 0)  # plain space passes
+    assert not use_paste("a→b\n" * 200) and use_paste("x" * 1001)
     # emission through a real uinput device, read back exclusively (grab) so Android never sees it
     clone = Clone(b"te-selftest", struct.pack("HHHH", 3, 1, 1, 1), bytes([0xFF] * 96))
     time.sleep(0.5)
@@ -234,7 +260,7 @@ def selftest():
     fcntl.ioctl(rd, 0x40044590, 1)
     chunks = []
     threading.Thread(target=lambda: [chunks.append(os.read(rd, 4096)) for _ in iter(lambda: select.select([rd], [], [], 1)[0], [])], daemon=True).start()
-    clone.expand(";ab", "Hi, There!\n~A")
+    clone.expand(";ab", "Hi, There!\n~A→")
     time.sleep(1.5)
     data, text, shift = b"".join(chunks), ";ab", False
     for off in range(0, len(data), 24):
@@ -245,7 +271,7 @@ def selftest():
             shift = bool(v)
         elif v == 1:
             text = text[:-1] if c == BS else text + ("\n" if c == 28 else KEYMAP[c][shift])
-    assert text == "Hi, There!\n~A", repr(text)
+    assert text == "Hi, There!\n~A->", repr(text)
     print("selftest ok")
 
 

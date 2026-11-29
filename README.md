@@ -8,6 +8,7 @@ It's a single Python script running as root. It intercepts the keyboard at the L
 - expands the moment the keyword is typed; no `;` prefix and no Space needed
 - matching is case-insensitive and fires anywhere, even inside a word
 - line breaks are typed as Shift+Enter, so chat apps don't send halfway through
+- snippets over 1000 characters are pasted instead (see below)
 - **Cmd/Meta+Space or Alt+Space opens app search** (Samsung Finder), like Spotlight
 
 Accessibility-based apps such as SnipDroid or Antarvani cover the on-screen keyboard; this doesn't.
@@ -16,10 +17,13 @@ Accessibility-based apps such as SnipDroid or Antarvani cover the on-screen keyb
 
 `te.py` grabs every physical keyboard (`EVIOCGRAB`) and mirrors it through a uinput clone with the same name and IDs, so Android keeps its keyboard layout. When the typed tail matches a keyword, it sends backspaces and then types the replacement.
 
+Long snippets are pasted rather than typed: web-based (WebView) apps scramble typed text once their text box holds about 1200 characters. `te.py` puts the snippet on the clipboard with `termux-clipboard-set` and presses Ctrl+V. This replaces whatever you had copied, and Android doesn't let background apps read the old clipboard to restore it. Change `PASTE_OVER` in `te.py` to move the limit.
+
 ## Requirements
 
 - Root (tested with KernelSU, Android 16, Samsung Galaxy Tab S7 with Book Cover Keyboard)
 - [Termux](https://termux.dev) with `pkg install python`
+- For pasting long snippets: the [Termux:API](https://f-droid.org/packages/com.termux.api/) app (same source as your Termux, e.g. both F-Droid) and `pkg install termux-api`
 
 ## Use
 
@@ -39,15 +43,19 @@ Snippets are a flat JSON object of `"keyword": "text"`. The file is reloaded on 
 python3 import_beeftext.py path/to/comboList.json
 ```
 
-This converts common non-ASCII punctuation (→ — × ² and curly quotes) to ASCII, and writes `snippets.json` with mode 600 because snippets often hold secrets.
+This writes `snippets.json` with mode 600, because snippets often hold secrets.
+
+### Start at boot
+
+Copy `textexpander.sh` to `/data/adb/service.d/` (KernelSU or Magisk) and `chmod 755` it. It waits for the first unlock, then starts `te.py` from `~/textexpander`; edit `DIR` if you keep it elsewhere.
 
 ## Limits
 
-- US layout, ASCII only (other characters are skipped)
+- US layout. Typed snippets are ASCII: common punctuation (→ — × ² curly quotes) becomes ASCII (`->`, `--`, ...) and other characters are skipped. Pasted snippets keep every character.
+- Pasting doesn't work in Termux itself (Ctrl+V isn't paste there)
 - Keywords expand instantly, so no keyword may appear inside another
-- Long snippets are typed key by key (about 2-5 ms per character)
+- Typed snippets take about 3 ms per character
 - The app-search hotkey targets Samsung's launcher (`com.sec.android.app.launcher/.search.SearchActivity`); change `FINDER` in `te.py` for other launchers
-- No autostart yet; start it from a KernelSU/Magisk `service.d` script if you want it at boot
 
 ## License
 

@@ -48,7 +48,7 @@ This writes `snippets.json` with mode 600, because snippets often hold secrets.
 
 ### Start at boot
 
-Copy `textexpander.sh` to `/data/adb/service.d/` (KernelSU or Magisk) and `chmod 755` it. It waits for the first unlock, then starts `te.py` from `~/textexpander`; edit `DIR` if you keep it elsewhere.
+Copy `textexpander.sh` to `/data/adb/service.d/` (KernelSU or Magisk) and `chmod 755` it. It waits for the first unlock, then starts `te.py` from this repo at `~/git/android-evdev-text-expander`; edit `DIR` if you cloned it elsewhere.
 
 ## Limits
 

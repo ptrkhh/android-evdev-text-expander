@@ -10,6 +10,7 @@ It's a single Python script running as root. It intercepts the keyboard at the L
 - line breaks are typed as Shift+Enter, so chat apps don't send halfway through
 - snippets over 1000 characters are pasted instead (see below)
 - **Cmd/Meta+Space or Alt+Space opens app search** (Samsung Finder), like Spotlight
+- the Book Cover's Lang key acts as Back and its Screenshot key as Delete (`REMAP` in `te.py`)
 
 Accessibility-based apps such as SnipDroid or Antarvani cover the on-screen keyboard; this doesn't.
 

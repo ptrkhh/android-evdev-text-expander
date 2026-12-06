@@ -17,6 +17,7 @@ FINDER = ["/system/bin/am", "start", "-n", "com.sec.android.app.launcher/.search
 SNIPPETS = os.path.expanduser("~/.config/textexpander/snippets.json")
 CLIP = "/data/data/com.termux/files/usr/bin/termux-clipboard-set"  # needs the Termux:API app
 CTRL, KEY_V = 29, 47
+REMAP = {122: 158, 99: 111}  # Lang (KEY_HANGEUL) -> Back, Screenshot (SYSRQ) -> Delete; Vendor_04e8.kl: 158 BACK, 111 FORWARD_DEL
 PASTE_OVER = 1000  # chars; typing scrambled at ~1200 in a WebView app, paste overwrites the clipboard
 ASCII = str.maketrans({"→": "->", "—": "--", "–": "-", "×": "x", "²": "^2",
                        "‘": "'", "’": "'", "“": '"', "”": '"', "…": "..."})
@@ -43,6 +44,8 @@ class Clone:
         for code in range(len(keybits) * 8):
             if keybits[code // 8] >> (code % 8) & 1:
                 fcntl.ioctl(self.fd, 0x40045565, code)  # UI_SET_KEYBIT
+        for code in REMAP.values():  # remap targets the physical keyboard may not declare
+            fcntl.ioctl(self.fd, 0x40045565, code)
         fcntl.ioctl(self.fd, 0x405C5503, struct.pack("8s80sI", devid, name, 0))  # UI_DEV_SETUP
         fcntl.ioctl(self.fd, 0x5501)  # UI_DEV_CREATE
 
@@ -206,6 +209,8 @@ def main():
                 continue
             for off in range(0, len(data) - 23, 24):
                 _, _, t, c, v = struct.unpack_from(EV, data, off)
+                if t == EV_KEY:
+                    c = REMAP.get(c, c)
                 if not clone:  # touch/pen/pad: any contact ends the current word
                     if t == EV_KEY and v == 1 and c in (330, 272, 320):
                         ex.buf = ""
@@ -249,6 +254,7 @@ def selftest():
     assert [ex.hotkey(SPACE, v) for v in (1, 2, 0)] == [True] * 3 and ex.launch
     ex.release(125)
     assert not ex.hotkey(SPACE, 1) and not ex.hotkey(SPACE, 0)  # plain space passes
+    assert REMAP.get(122) == 158  # Lang -> Back
     assert not use_paste("a→b\n" * 200) and use_paste("x" * 1001)
     # emission through a real uinput device, read back exclusively (grab) so Android never sees it
     clone = Clone(b"te-selftest", struct.pack("HHHH", 3, 1, 1, 1), bytes([0xFF] * 96))

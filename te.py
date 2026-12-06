@@ -5,7 +5,7 @@ Grabs every real keyboard in /dev/input, mirrors it through a uinput clone, and 
 typed tail matches a trigger in snippets.json sends N backspaces + the replacement.
 Run as root:  su -c 'python3 te.py'        Self-test: su -c 'python3 te.py --selftest'
 """
-import fcntl, glob, json, os, select, signal, struct, subprocess, sys, threading, time
+import contextlib, fcntl, glob, io, json, os, select, signal, struct, subprocess, sys, tempfile, threading, time
 
 EV = "llHHi"  # struct input_event on 64-bit
 EV_SYN, EV_KEY = 0, 1
@@ -15,7 +15,9 @@ MODS = {29, 97, 56, 100, 125, 126}  # ctrl, alt, meta
 HOTMODS = {56, 100, 125, 126}  # alt, meta: +Space opens the launcher
 FINDER = ["/system/bin/am", "start", "-n", "com.sec.android.app.launcher/.search.SearchActivity"]
 SNIPPETS = os.path.expanduser("~/.config/textexpander/snippets.json")
-CLIP = "/data/data/com.termux/files/usr/bin/termux-clipboard-set"  # needs the Termux:API app
+# needs the Termux:API app; its binary, not the termux-clipboard-set sh wrapper, so a timeout kills it instead of orphaning it
+CLIP = ["/data/data/com.termux/files/usr/libexec/termux-api", "Clipboard", "-e", "api_version", "2", "--ez", "set", "true"]
+API_ON = ["/system/bin/pm", "enable", "com.termux.api"]  # Samsung's AutoDisableHandler disables it when it looks unused
 CTRL, KEY_V = 29, 47
 REMAP = {122: 158, 99: 111}  # Lang (KEY_HANGEUL) -> Back, Screenshot (SYSRQ) -> Delete; Vendor_04e8.kl: 158 BACK, 111 FORWARD_DEL
 PASTE_OVER = 1000  # chars; typing scrambled at ~1200 in a WebView app, paste overwrites the clipboard
@@ -61,20 +63,15 @@ class Clone:
             self.frame((EV_KEY, SHIFTL, 0))
 
     def expand(self, trigger, text):
-        if use_paste(text):  # long: paste like Beeftext; typing scrambles in laggy WebView apps
-            try:
-                subprocess.run([CLIP], input=text.encode(), timeout=5, check=True)
-            except (OSError, subprocess.SubprocessError) as e:
-                print(f"clipboard failed, typing instead: {e}", file=sys.stderr)
-            else:
-                time.sleep(0.1)
-                for _ in trigger:
-                    self.tap(BS)
-                    time.sleep(0.002)
-                self.frame((EV_KEY, CTRL, 1))
-                self.tap(KEY_V)
-                self.frame((EV_KEY, CTRL, 0))
-                return
+        if use_paste(text) and set_clipboard(text):  # long: paste like Beeftext; typing scrambles in laggy WebView apps
+            time.sleep(0.1)
+            for _ in trigger:
+                self.tap(BS)
+                time.sleep(0.002)
+            self.frame((EV_KEY, CTRL, 1))
+            self.tap(KEY_V)
+            self.frame((EV_KEY, CTRL, 0))
+            return
         for _ in trigger:
             self.tap(BS)
             time.sleep(0.002)
@@ -90,6 +87,19 @@ class Clone:
 
 def use_paste(text):
     return len(text) > PASTE_OVER
+
+
+def set_clipboard(text):
+    """Copy via Termux:API; if that fails, re-enable the app and try once more. False: caller types instead."""
+    for fix in (None, API_ON):
+        try:
+            if fix:
+                subprocess.run(fix, stdout=subprocess.DEVNULL, timeout=10, check=True)
+            subprocess.run(CLIP, input=text.encode(), timeout=5, check=True)
+            return True
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"clipboard failed{' again, typing instead' if fix else ', re-enabling Termux:API'}: {e}", file=sys.stderr)
+    return False
 
 
 class Expander:
@@ -256,6 +266,13 @@ def selftest():
     assert not ex.hotkey(SPACE, 1) and not ex.hotkey(SPACE, 0)  # plain space passes
     assert REMAP.get(122) == 158  # Lang -> Back
     assert not use_paste("a→b\n" * 200) and use_paste("x" * 1001)
+    global CLIP, API_ON  # a failed copy re-enables Termux:API and retries once, then gives up (caller types)
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()) as err:
+        CLIP, API_ON = ["test", "-e", tmp + "/on"], ["touch", tmp + "/on"]  # fails until "re-enabled"
+        assert set_clipboard("x")
+        CLIP = ["false"]
+        assert not set_clipboard("x")
+    assert err.getvalue().count("clipboard failed") == 3, err.getvalue()
     # emission through a real uinput device, read back exclusively (grab) so Android never sees it
     clone = Clone(b"te-selftest", struct.pack("HHHH", 3, 1, 1, 1), bytes([0xFF] * 96))
     time.sleep(0.5)

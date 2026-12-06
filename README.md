@@ -18,7 +18,7 @@ Accessibility-based apps such as SnipDroid or Antarvani cover the on-screen keyb
 
 `te.py` grabs every physical keyboard (`EVIOCGRAB`) and mirrors it through a uinput clone with the same name and IDs, so Android keeps its keyboard layout. When the typed tail matches a keyword, it sends backspaces and then types the replacement.
 
-Long snippets are pasted rather than typed: web-based (WebView) apps scramble typed text once their text box holds about 1200 characters. `te.py` puts the snippet on the clipboard with `termux-clipboard-set` and presses Ctrl+V. This replaces whatever you had copied, and Android doesn't let background apps read the old clipboard to restore it. Change `PASTE_OVER` in `te.py` to move the limit.
+Long snippets are pasted rather than typed: web-based (WebView) apps scramble typed text once their text box holds about 1200 characters. `te.py` puts the snippet on the clipboard through Termux:API (the `termux-api` binary behind `termux-clipboard-set`) and presses Ctrl+V. This replaces whatever you had copied, and Android doesn't let background apps read the old clipboard to restore it. Change `PASTE_OVER` in `te.py` to move the limit.
 
 ## Requirements
 
@@ -54,6 +54,7 @@ Copy `textexpander.sh` to `/data/adb/service.d/` (KernelSU or Magisk) and `chmod
 
 - US layout. Typed snippets are ASCII: common punctuation (→ — × ² curly quotes) becomes ASCII (`->`, `--`, ...) and other characters are skipped. Pasted snippets keep every character.
 - Pasting doesn't work in Termux itself (Ctrl+V isn't paste there)
+- Samsung's auto-disabler turns Termux:API off when it looks unused (it never opens, it only receives broadcasts). The next long snippet then waits about 7 s while `te.py` turns it back on (`pm enable com.termux.api`) and retries
 - Keywords expand instantly, so no keyword may appear inside another
 - Typed snippets take about 3 ms per character
 - The app-search hotkey targets Samsung's launcher (`com.sec.android.app.launcher/.search.SearchActivity`); change `FINDER` in `te.py` for other launchers

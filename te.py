@@ -21,6 +21,11 @@ API_ON = ["/system/bin/pm", "enable", "com.termux.api"]  # Samsung's AutoDisable
 CTRL, KEY_V = 29, 47
 REMAP = {122: 158, 99: 111}  # Lang (KEY_HANGEUL) -> Back, Screenshot (SYSRQ) -> Delete; Vendor_04e8.kl: 158 BACK, 111 FORWARD_DEL
 PASTE_OVER = 1000  # chars; typing scrambled at ~1200 in a WebView app, paste overwrites the clipboard
+# One UI Home's Alt+Tab list starts with nothing focused until loaded; an Alt release before that switches nothing,
+# so a quick Alt+Tab tap did nothing. Its repository logs this line once the list is loaded.
+ALTS, TAB = {56, 100}, 15
+SWITCHER_LOG = ["/system/bin/logcat", "-b", "main", "-v", "epoch", "-s", "HoneySpace.TaskSwitcherRepositoryImpl:I", "-T"]
+SWITCHER_READY, SWITCHER_WAIT, SWITCHER_MARGIN = b"updateFilteredItems", 2.0, 0.15
 ASCII = str.maketrans({"→": "->", "—": "--", "–": "-", "×": "x", "²": "^2",
                        "‘": "'", "’": "'", "“": '"', "”": '"', "…": "..."})
 
@@ -109,6 +114,36 @@ def set_clipboard(text):
     return False
 
 
+def switcher_watch():
+    """Start reading One UI Home's Alt+Tab log; returns (logcat, deadline) for switcher_wait."""
+    return (subprocess.Popen(SWITCHER_LOG + [f"{time.time() - 0.05:.3f}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL),
+            time.time() + SWITCHER_WAIT)
+
+
+def switcher_wait(proc, deadline):
+    """Block until the Alt+Tab list was loaded SWITCHER_MARGIN ago (or the deadline). True if it loaded."""
+    seen = b""
+    try:
+        while (i := seen.find(SWITCHER_READY)) < 0:
+            left = deadline - time.time()
+            if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                return False
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                return False
+            seen += chunk
+        try:  # -v epoch: the line starts with its timestamp
+            logged = float(seen[seen.rfind(b"\n", 0, i) + 1:i].split()[0])
+        except (ValueError, IndexError):
+            logged = time.time()
+        # shortcut: fixed margin for the list's first bind (which sets the focus); raise it if quick taps still drop
+        time.sleep(max(0.0, min(logged + SWITCHER_MARGIN - time.time(), SWITCHER_MARGIN)))
+        return True
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 class Expander:
     def __init__(self, path):
         self.path, self.mtime, self.snips = path, 0, {}
@@ -187,7 +222,7 @@ def probe(path):
 
 
 def main():
-    ex, devs, seen, last = Expander(SNIPPETS), {}, set(), 0  # devs: fd -> (path, clone or None)
+    ex, devs, seen, last, switcher = Expander(SNIPPETS), {}, set(), 0, None  # devs: fd -> (path, clone or None)
     ex.load()
     try:  # restarted via su from a shell without them (e.g. a Claude session), Termux's am hangs and long snippets get typed
         os.environ.update(boot_env())
@@ -242,7 +277,12 @@ def main():
                     (ex.press if v else ex.release)(c)
                 elif t != EV_SYN:
                     continue
+                if t == EV_KEY and c in ALTS and v == 0 and switcher and not ex.mods & ALTS:
+                    switcher_wait(*switcher)  # hold Alt's release until the Alt+Tab list can take it
+                    switcher = None
                 os.write(clone.fd, struct.pack(EV, 0, 0, t, c, v))
+                if t == EV_KEY and c == TAB and v == 1 and ex.mods & ALTS and not switcher:
+                    switcher = switcher_watch()
                 # open after the modifier is up, else Meta's own release (Home) closes the search
                 if t == EV_SYN and ex.launch and not ex.mods & HOTMODS:
                     ex.launch = False
@@ -276,6 +316,14 @@ def selftest():
     ex.release(125)
     assert not ex.hotkey(SPACE, 1) and not ex.hotkey(SPACE, 0)  # plain space passes
     assert REMAP.get(122) == 158  # Lang -> Back
+    # Alt+Tab hold: True once the list-loaded line shows up, False at the deadline; logcat is killed either way
+    fake = lambda sh: subprocess.Popen(["sh", "-c", sh], stdout=subprocess.PIPE)
+    t0 = time.time()
+    p = fake(f'echo "  {t0:.3f} 1 1 I T: loadFilteredItems"; sleep 0.2; echo "  {t0 + 0.2:.3f} 1 1 I T: updateFilteredItems, x"; sleep 9')
+    assert switcher_wait(p, t0 + 2) and p.returncode is not None
+    assert 0.3 < time.time() - t0 < 1, time.time() - t0  # 0.2 s to load + the margin
+    p, t0 = fake("sleep 9"), time.time()
+    assert not switcher_wait(p, t0 + 0.3) and p.returncode is not None and time.time() - t0 < 1
     assert not use_paste("a→b\n" * 200) and use_paste("x" * 1001)
     assert "BOOTCLASSPATH" in {**os.environ, **boot_env()}  # Termux's am (CLIP) needs it however te.py was started
     global CLIP, API_ON  # a failed copy re-enables Termux:API and retries once, then gives up (caller types)

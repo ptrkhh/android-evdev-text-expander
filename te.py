@@ -89,6 +89,13 @@ def use_paste(text):
     return len(text) > PASTE_OVER
 
 
+def boot_env():
+    """Android's boot env vars this process lacks (BOOTCLASSPATH...), read from zygote, which init started with them."""
+    pid = subprocess.run(["/system/bin/pidof", "zygote64"], capture_output=True, text=True).stdout.split()[0]
+    pairs = (e.split("=", 1) for e in open(f"/proc/{pid}/environ").read().split("\0") if "=" in e)
+    return {k: v for k, v in pairs if k not in os.environ and not k.startswith("ANDROID_SOCKET_")}  # zygote's own fds
+
+
 def set_clipboard(text):
     """Copy via Termux:API; if that fails, re-enable the app and try once more. False: caller types instead."""
     for fix in (None, API_ON):
@@ -182,6 +189,10 @@ def probe(path):
 def main():
     ex, devs, seen, last = Expander(SNIPPETS), {}, set(), 0  # devs: fd -> (path, clone or None)
     ex.load()
+    try:  # restarted via su from a shell without them (e.g. a Claude session), Termux's am hangs and long snippets get typed
+        os.environ.update(boot_env())
+    except (OSError, IndexError) as e:
+        print(f"boot env: {e}; long snippets may get typed", file=sys.stderr)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     while True:
         if time.time() - last > 2:  # hotplug scan
@@ -266,6 +277,7 @@ def selftest():
     assert not ex.hotkey(SPACE, 1) and not ex.hotkey(SPACE, 0)  # plain space passes
     assert REMAP.get(122) == 158  # Lang -> Back
     assert not use_paste("a→b\n" * 200) and use_paste("x" * 1001)
+    assert "BOOTCLASSPATH" in {**os.environ, **boot_env()}  # Termux's am (CLIP) needs it however te.py was started
     global CLIP, API_ON  # a failed copy re-enables Termux:API and retries once, then gives up (caller types)
     with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()) as err:
         CLIP, API_ON = ["test", "-e", tmp + "/on"], ["touch", tmp + "/on"]  # fails until "re-enabled"
